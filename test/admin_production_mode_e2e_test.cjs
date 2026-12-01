@@ -91,7 +91,7 @@ async function product() {
   return testProduct;
 }
 
-test('Local Admin (proxy) on a test target: banner, Upload Image hidden, Supabase picker kept', { skip }, async () => {
+test('Local Admin (proxy) on a test target: banner, Upload Image shown, Supabase picker kept', { skip }, async () => {
   const page = await openAdmin(`http://127.0.0.1:${proxy.port}/admin`);
   const ui = await page.evaluate(() => ({
     banner: document.getElementById('adminEnvBanner').textContent,
@@ -101,7 +101,7 @@ test('Local Admin (proxy) on a test target: banner, Upload Image hidden, Supabas
   }));
   assert.match(ui.banner, /^TEST TARGET \(not Production\): http:\/\/127\.0\.0\.1:\d+$/);
   assert.match(ui.cls, /test-target/);
-  assert.equal(ui.upload, 'none');
+  assert.notEqual(ui.upload, 'none', 'Upload Image is offered on every environment');
   assert.notEqual(ui.picker, 'none');
   await page.close();
 });

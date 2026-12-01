@@ -138,12 +138,12 @@ const get = async (url, auth = true) => {
 
 test('endpoints: admin only; not configured -> 503 with a clear message', async () => {
   process.env.SUPABASE_URL = ''; process.env.SUPABASE_SERVICE_ROLE_KEY = '';
-  assert.equal((await get('/api/admin/storage-images?folder=cabinets', false)).status, 401);
+  assert.equal((await get('/api/admin/storage-images?folder=cabinets&category=cabinets', false)).status, 401);
   assert.equal((await get('/api/admin/storage-folders', false)).status, 401);
   const folders = await get('/api/admin/storage-folders');
   assert.equal(folders.body.configured, false);
   assert.deepEqual(folders.body.folders, ['cabinets', 'pdf-catalog']);
-  const off = await get('/api/admin/storage-images?folder=cabinets');
+  const off = await get('/api/admin/storage-images?folder=cabinets&category=cabinets');
   assert.equal(off.status, 503);
   assert.match(off.body.error, /not set up/);
 });
@@ -151,15 +151,21 @@ test('endpoints: admin only; not configured -> 503 with a clear message', async 
 test('endpoints: list pictures with encoded public URLs; key never in a response; bad folder refused', async () => {
   process.env.SUPABASE_URL = FAKE_URL; process.env.SUPABASE_SERVICE_ROLE_KEY = FAKE_KEY;
   assert.equal((await get('/api/admin/storage-folders')).body.configured, true);
-  const res = await get('/api/admin/storage-images?folder=cabinets');
+  const res = await get('/api/admin/storage-images?folder=cabinets&category=cabinets');
   assert.equal(res.status, 200, res.text);
   assert.equal(res.body.images.length, 6);
-  assert.deepEqual((await get('/api/admin/storage-images?folder=cabinets&search=roma%20grey')).body.images.map(i => i.name), ['Aqua roma grey.jpg']);
+  assert.deepEqual((await get('/api/admin/storage-images?folder=cabinets&category=cabinets&search=roma%20grey')).body.images.map(i => i.name), ['Aqua roma grey.jpg']);
   assert.ok(res.body.images.every(i => i.url.startsWith(`${FAKE_URL}/storage/v1/object/public/ro-product-images/cabinets/`)));
   assert.ok(!res.text.includes(FAKE_KEY), 'service key not in the response');
-  assert.equal((await get('/api/admin/storage-images?folder=../secret')).status, 400);
+  assert.equal((await get('/api/admin/storage-images?folder=../secret&category=cabinets')).status, 400);
+  // The picker's category must be one of the seven: missing, unknown or unsafe ones are refused.
+  for (const q of ['folder=cabinets', 'folder=cabinets&category=', 'folder=cabinets&category=accessories', 'folder=cabinets&category=..%2F..%2Fro']) {
+    const refused = await get(`/api/admin/storage-images?${q}`);
+    assert.equal(refused.status, 400, q);
+    assert.equal(refused.body.error, 'Unsupported product category. Please select a valid product category before uploading an image.', q);
+  }
   globalThis.__storageFail = true;
-  const failed = await get('/api/admin/storage-images?folder=pdf-catalog');
+  const failed = await get('/api/admin/storage-images?folder=pdf-catalog&category=systems');
   globalThis.__storageFail = false;
   assert.equal(failed.status, 502);
   assert.ok(!failed.text.includes(FAKE_KEY));

@@ -2851,8 +2851,11 @@
               <label class="form-label">Product Image</label>
               <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap;">
                 <input type="text" id="prodImg" class="form-control" style="flex: 1; min-width: 220px;" placeholder="Image URL, or Upload Image, or Choose from Supabase" onpaste="handleProductImagePaste(event)" oninput="pendingProductImage = ''; this.setCustomValidity(''); showProductImagePreview(this.value, '')">
-                <button type="button" class="btn-secondary" id="prodUploadImageBtn" style="white-space: nowrap; display: none;" onclick="document.getElementById('singleProdFileInput').click()">
-                  <i class="fa-solid fa-upload"></i> Upload Image
+                <button type="button" class="btn-secondary" id="prodUploadImageBtn" style="white-space: nowrap;" onclick="document.getElementById('singleProdFileInput').click()">
+                  <i class="fa-solid fa-upload"></i> <span id="prodUploadImageLabel">Upload Image</span>
+                </button>
+                <button type="button" class="btn-secondary" id="prodRemoveImageBtn" style="white-space: nowrap; display: none;" onclick="removeProductImage()">
+                  <i class="fa-solid fa-trash-can"></i> Remove Image
                 </button>
                 <button type="button" class="btn-secondary" id="openStoragePickerBtn" style="white-space: nowrap;" onclick="openStoragePicker()">
                   <i class="fa-solid fa-cloud"></i> Choose from Supabase
@@ -2862,6 +2865,12 @@
               <div id="singleProdImgPreview" style="margin-top: 8px; display: none; align-items: center; gap: 10px;">
                 <img id="singleProdImgThumb" src="" alt="Product image preview" style="width: 64px; height: 64px; object-fit: contain; border-radius: 6px; border: 1px solid var(--border); padding: 2px; background: white;" onerror="this.onerror=null; this.src='/purifier.jpg'; document.getElementById('singleProdImgNote').innerText = 'Image could not be loaded (showing the default picture)'; document.getElementById('singleProdImgNote').style.color = '#B91C1C';">
                 <span id="singleProdImgNote" style="font-size: 0.8rem; color: #047857; font-weight: 700;">✓ Image selected</span>
+              </div>
+              <div id="prodImgProgress" role="status" aria-live="polite" style="display: none; margin-top: 8px;">
+                <div style="height: 6px; background: #E2E8F0; border-radius: 4px; overflow: hidden;">
+                  <div id="prodImgProgressBar" style="height: 100%; width: 0%; background: #2563EB; transition: width 0.2s;"></div>
+                </div>
+                <small id="prodImgProgressText" style="color: #475569;"></small>
               </div>
             </div>
             <div class="form-group col-span-2">
@@ -3282,12 +3291,10 @@
       } else {
         banner.textContent = 'Unknown server — saving is disabled here. Use the Production Admin or the local test copy.';
       }
-      // Uploaded pictures would be stored in the database, not Supabase Storage:
-      // in Production use "Choose from Supabase" or paste the picture's URL.
-      const upload = document.getElementById('prodUploadImageBtn');
-      if (upload) upload.style.display = ADMIN_ENV.mode === 'local-test' ? '' : 'none';
+      // Upload Image works in every environment: the picture goes to Supabase
+      // Storage through the server (see uploadProductImageRequest).
       const imgInput = document.getElementById('prodImg');
-      if (imgInput && ADMIN_ENV.mode !== 'local-test') imgInput.placeholder = 'Paste a Supabase image URL, or Choose from Supabase';
+      if (imgInput) imgInput.placeholder = 'Image URL, or Upload Image, or Choose from Supabase';
     }
 
     let writeStatusTimer = null;
@@ -4205,34 +4212,109 @@
     // Image chosen with "Upload Image" (data URL), sent with the next save.
     let pendingProductImage = '';
 
-    function handleSingleProdFileSelect(event) {
-      const file = event.target.files[0];
-      if (!file) return;
+    // ---- Product picture upload -------------------------------------------
+    // The picture is uploaded as soon as it is chosen. The server stores it in
+    // Supabase Storage and returns its URL, which fills the Product Image field;
+    // Save Product then keeps that URL. A failed upload leaves the field as it was.
+    const PRODUCT_IMAGE_MAX_BYTES = 5 * 1024 * 1024;
+    const PRODUCT_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
+    // Same text as the server (storage_images.js UNSUPPORTED_CATEGORY_MESSAGE).
+    const UNSUPPORTED_CATEGORY_MESSAGE = 'Unsupported product category. Please select a valid product category before uploading an image.';
 
-      const allowedExts = ['jpg', 'jpeg', 'png', 'webp'];
-      const fileExt = (file.name.split('.').pop() || '').toLowerCase();
-      const mimeType = (file.type || '').toLowerCase();
+    function setProdImgProgress(percent, text, failed = false) {
+      const box = document.getElementById('prodImgProgress');
+      if (!box) return;
+      if (percent === null) { box.style.display = 'none'; return; }
+      box.style.display = 'block';
+      const bar = document.getElementById('prodImgProgressBar');
+      bar.style.width = `${Math.max(0, Math.min(100, percent))}%`;
+      bar.style.background = failed ? '#B91C1C' : '#2563EB';
+      const label = document.getElementById('prodImgProgressText');
+      label.innerText = text || '';
+      label.style.color = failed ? '#B91C1C' : '#475569';
+    }
 
-      if (!allowedExts.includes(fileExt) && !mimeType.startsWith('image/')) {
-        alert("Please upload JPG, JPEG, PNG or WEBP image.");
-        event.target.value = '';
-        return;
-      }
+    /** Upload / Replace label and the Remove button, from whether a picture is set. */
+    function syncProductImageControls() {
+      const hasImage = String(document.getElementById('prodImg')?.value || '').trim() !== '';
+      const label = document.getElementById('prodUploadImageLabel');
+      if (label) label.innerText = hasImage ? 'Replace Image' : 'Upload Image';
+      const remove = document.getElementById('prodRemoveImageBtn');
+      if (remove) remove.style.display = hasImage ? '' : 'none';
+    }
 
-      if (file.size > 5 * 1024 * 1024) {
-        alert("Image size must be less than 5 MB.");
-        event.target.value = '';
-        return;
-      }
-
-      prepareProductImage(file).then(base64Str => {
-        pendingProductImage = base64Str;
-        document.getElementById('prodImg').value = file.name;
-        showProductImagePreview(base64Str, '✓ Image selected (uploaded when you press Save)');
-      }).catch(err => {
-        alert(err.message || 'Image could not be used.');
-        event.target.value = '';
+    /** POSTs the picture to the server (JSON, admin login). Resolves with { url, path }. */
+    function uploadProductImageRequest(dataUrl, category, onProgress) {
+      return new Promise((resolve, reject) => {
+        const token = getAdminToken();
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', '/api/admin/product-images');
+        xhr.setRequestHeader('Content-Type', 'application/json');
+        if (token) {
+          xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+          xhr.setRequestHeader('x-admin-token', token);
+        }
+        xhr.upload.onprogress = event => {
+          if (event.lengthComputable) onProgress(Math.round((event.loaded / event.total) * 100));
+        };
+        xhr.onload = () => {
+          let data = {};
+          try { data = JSON.parse(xhr.responseText || '{}'); } catch (_) { data = {}; }
+          if (xhr.status === 401) { clearAdminToken(); showAdminLoginScreen(); }
+          if (xhr.status >= 200 && xhr.status < 300 && data.success && data.url) return resolve(data);
+          reject(new Error(data.error || `Upload failed (status ${xhr.status}). Nothing was saved.`));
+        };
+        xhr.onerror = () => reject(new Error('Network problem: the picture was not uploaded. Please try again.'));
+        xhr.send(JSON.stringify({ dataUrl, category }));
       });
+    }
+
+    async function handleSingleProdFileSelect(event) {
+      const input = event.target;
+      const file = input.files && input.files[0];
+      input.value = ''; // the same file can be chosen again later
+      if (!file) return;
+      const ext = (file.name.split('.').pop() || '').toLowerCase();
+      const extOk = ['jpg', 'jpeg', 'png', 'webp'].includes(ext);
+      const typeOk = file.type ? PRODUCT_IMAGE_TYPES.includes(file.type.toLowerCase()) : true;
+      if (!extOk || !typeOk) {
+        setProdImgProgress(100, 'Choose a JPG, PNG or WEBP picture.', true);
+        return;
+      }
+      if (file.size > PRODUCT_IMAGE_MAX_BYTES) {
+        setProdImgProgress(100, 'Image size must be 5 MB or less.', true);
+        return;
+      }
+      const category = document.getElementById('prodCategory')?.value || '';
+      if (!category) {
+        setProdImgProgress(100, UNSUPPORTED_CATEGORY_MESSAGE, true);
+        return;
+      }
+      setProdImgProgress(0, `Uploading ${file.name}…`);
+      try {
+        const dataUrl = await prepareProductImage(file);
+        const result = await uploadProductImageRequest(dataUrl, category, percent => {
+          setProdImgProgress(percent, `Uploading ${file.name}… ${percent}%`);
+        });
+        pendingProductImage = '';
+        const field = document.getElementById('prodImg');
+        field.value = result.url;
+        field.setCustomValidity('');
+        setProdImgProgress(null);
+        showProductImagePreview(result.url, `✓ Uploaded: ${file.name}`);
+      } catch (err) {
+        // The field keeps the picture it had before.
+        setProdImgProgress(100, err.message || 'Picture upload failed. Nothing was saved.', true);
+      }
+    }
+
+    function removeProductImage() {
+      pendingProductImage = '';
+      const field = document.getElementById('prodImg');
+      field.value = '';
+      field.setCustomValidity('');
+      showProductImagePreview('', '');
+      setProdImgProgress(100, 'Picture removed. Save the product to apply this.');
     }
 
     function handleProductImagePaste(event) {
@@ -4253,11 +4335,13 @@
       const label = document.getElementById('singleProdImgNote');
       if (!thumb || !box) return;
       const value = String(src || '').trim();
+      syncProductImageControls();
       if (!value) { box.style.display = 'none'; return; }
       if (label) { label.innerText = note || 'Current image'; label.style.color = '#047857'; }
       thumb.onerror = function () { this.onerror = null; this.src = '/purifier.jpg'; if (label) { label.innerText = 'Image could not be loaded (showing the default picture)'; label.style.color = '#B91C1C'; } };
       thumb.src = value.startsWith('data:') ? value : formatImgUrl(value);
       box.style.display = 'flex';
+      syncProductImageControls();
     }
 
     // ---- Choose from Supabase -------------------------------------------------
@@ -4318,19 +4402,31 @@
       renderStoragePreview();
       document.getElementById('storageSearchInput').value = '';
       status.innerText = 'Loading folders...';
+      // Only the seven product categories have a picture folder. Any other
+      // category gets this message first (even if Storage is unreachable);
+      // nothing is listed and no folder is guessed.
+      const category = document.getElementById('prodCategory').value;
+      const unsupported = () => {
+        status.innerText = UNSUPPORTED_CATEGORY_MESSAGE;
+        document.getElementById('storageImageGrid').innerHTML = '';
+      };
+      if (!category) return unsupported();
       try {
         if (!storagePicker.folders.length) {
           const res = await adminFetch('/api/admin/storage-folders');
           const data = await res.json();
+          if (Array.isArray(data.supportedCategories)) storagePicker.supportedCategories = data.supportedCategories;
+          if (storagePicker.supportedCategories && !storagePicker.supportedCategories.includes(category)) return unsupported();
           if (!data.success) throw new Error(data.error || 'Could not load folders.');
           storagePicker.folders = data.folders || [];
           storagePicker.categoryFolders = data.categoryFolders || {};
           storagePicker.configured = data.configured;
         }
+        if (storagePicker.supportedCategories && !storagePicker.supportedCategories.includes(category)) return unsupported();
+        if (!storagePicker.categoryFolders[category]) return unsupported();
         const select = document.getElementById('storageFolderSelect');
         select.innerHTML = storagePicker.folders.map(f => `<option value="${f}">${f}</option>`).join('');
-        const category = document.getElementById('prodCategory').value;
-        select.value = storagePicker.categoryFolders[category] || storagePicker.folders[0] || '';
+        select.value = storagePicker.categoryFolders[category];
         if (storagePicker.configured === false) {
           status.innerText = 'Choosing pictures from Supabase is not set up on this server. Use Image URL or Upload Image.';
           document.getElementById('storageImageGrid').innerHTML = '';
@@ -4359,7 +4455,7 @@
       if (reset) { storagePicker.images = []; storagePicker.nextOffset = 0; storagePicker.selected = null; renderStoragePreview(); }
       status.innerText = 'Loading pictures...';
       try {
-        const params = new URLSearchParams({ folder, offset: String(storagePicker.nextOffset) });
+        const params = new URLSearchParams({ folder, offset: String(storagePicker.nextOffset), category: document.getElementById('prodCategory').value || '' });
         if (search) params.set('search', search);
         const res = await adminFetch(`/api/admin/storage-images?${params}`);
         const data = await res.json();

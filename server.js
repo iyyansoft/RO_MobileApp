@@ -15,7 +15,7 @@ const { purchaseMode, bulkQuantityProblem, modeConflict, bulkOrdersReady, bulkFi
 const { rateLimit } = require('./rate_limit');
 const { parseSpecifications, specificationLines, parseFeatures } = require('./product_info');
 const { cleanShareText } = require('./share_text');
-const { STORAGE_BUCKET, STORAGE_FOLDERS, CATEGORY_FOLDERS, categoryFolders, storageListRequest, listStorageFolders, listStorageImages, productImageProblem } = require('./storage_images');
+const { STORAGE_BUCKET, STORAGE_FOLDERS, CATEGORY_FOLDERS, categoryFolders, storageListRequest, listStorageFolders, listStorageImages, productImageProblem, uploadProductImage, decodeImageDataUrl: decodeUploadDataUrl, UPLOAD_LIMIT_BYTES, UNSUPPORTED_CATEGORY_MESSAGE, SUPPORTED_CATEGORIES, uploadFolderForCategory } = require('./storage_images');
 const { requireDealerSession, DEALER_DATA_ROUTES } = require('./dealer_auth');
 const { orderQuantityProblem, availability, minOrderQuantity, maxOrderQuantity, stockEnforced } = require('./order_rules');
 const { ORDER_STATUSES, normalizeOrderStatus, normalizePaymentStatus, effectiveOrderStatus, orderStatusChangeError, paymentStatusChangeError } = require('./order_status');
@@ -2458,6 +2458,37 @@ ${preview ? `<meta name="twitter:image" content="${e(imageUrl)}">` : ''}
 </html>`);
 });
 
+// Admin: upload a product picture to the existing Supabase Storage bucket.
+// Only an authenticated Admin can call it. The service key is read here on the
+// server and never leaves it; the browser gets only the public URL and path.
+app.post('/api/admin/product-images', requireAdminAuth, async (req, res) => {
+  try {
+    // Only the seven product categories have a folder; anything else is refused
+    // before the file is read or Storage is contacted.
+    if (!uploadFolderForCategory(req.body && req.body.category)) {
+      return res.status(400).json({ success: false, error: UNSUPPORTED_CATEGORY_MESSAGE });
+    }
+    const cfg = storageBrowseConfig();
+    if (!cfg.supabaseUrl || !cfg.serviceKey) {
+      return res.status(503).json({ success: false, error: 'Picture upload is not set up on this server yet (Supabase Storage is not configured). Use Image URL instead.' });
+    }
+    const bytes = decodeUploadDataUrl(req.body && req.body.dataUrl);
+    if (!bytes) return res.status(400).json({ success: false, error: 'Choose a JPG, PNG or WEBP picture.' });
+    if (bytes.length > UPLOAD_LIMIT_BYTES) return res.status(413).json({ success: false, error: 'Image file size exceeds the 5 MB limit.' });
+    const result = await uploadProductImage({
+      supabaseUrl: cfg.supabaseUrl,
+      serviceKey: cfg.serviceKey,
+      categoryKey: req.body && req.body.category,
+      bytes,
+    });
+    return res.json({ success: true, url: result.url, path: result.path, bytes: result.bytes, contentType: result.contentType });
+  } catch (error) {
+    if (error.status) return res.status(error.status).json({ success: false, error: error.message });
+    console.error('[PRODUCT IMAGE UPLOAD]', error.name || 'error');
+    return res.status(500).json({ success: false, error: 'Picture upload failed. Nothing was saved.' });
+  }
+});
+
 // Admin: browse pictures already uploaded to Supabase Storage (read-only listing;
 // the service key stays on the server). The chosen picture is saved as its public URL.
 const storageBrowseConfig = () => ({
@@ -2474,16 +2505,20 @@ async function storageFoldersNow({ supabaseUrl, serviceKey }) {
 }
 app.get('/api/admin/storage-folders', requireAdminAuth, async (req, res) => {
   const { supabaseUrl, serviceKey } = storageBrowseConfig();
-  if (!supabaseUrl || !serviceKey) return res.json({ success: true, configured: false, bucket: STORAGE_BUCKET, folders: STORAGE_FOLDERS, categoryFolders: CATEGORY_FOLDERS });
+  if (!supabaseUrl || !serviceKey) return res.json({ success: true, configured: false, bucket: STORAGE_BUCKET, folders: STORAGE_FOLDERS, categoryFolders: CATEGORY_FOLDERS, supportedCategories: SUPPORTED_CATEGORIES });
   try {
     const folders = await storageFoldersNow({ supabaseUrl, serviceKey });
-    res.json({ success: true, configured: true, bucket: STORAGE_BUCKET, folders, categoryFolders: categoryFolders(folders) });
+    res.json({ success: true, configured: true, bucket: STORAGE_BUCKET, folders, categoryFolders: categoryFolders(folders), supportedCategories: SUPPORTED_CATEGORIES });
   } catch (error) {
     console.error('Storage folder list failed:', error.status || '', error.message);
-    res.status(502).json({ success: false, error: 'Could not load folders from Supabase Storage. Please try again.' });
+    res.status(502).json({ success: false, error: 'Could not load folders from Supabase Storage. Please try again.', supportedCategories: SUPPORTED_CATEGORIES });
   }
 });
 app.get('/api/admin/storage-images', requireAdminAuth, async (req, res) => {
+  // The picker belongs to a product form: its category must be one of the seven.
+  if (!uploadFolderForCategory(req.query.category)) {
+    return res.status(400).json({ success: false, error: UNSUPPORTED_CATEGORY_MESSAGE });
+  }
   const { supabaseUrl, serviceKey } = storageBrowseConfig();
   if (!supabaseUrl || !serviceKey) {
     return res.status(503).json({ success: false, configured: false, error: 'Choosing pictures from Supabase is not set up on this server (Supabase Storage key missing). Use Image URL or Upload Image.' });
